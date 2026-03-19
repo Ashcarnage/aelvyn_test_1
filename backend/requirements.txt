@@ -1,0 +1,8 @@
+pydantic-ai-slim[google]
+ag-ui-protocol
+fastapi
+uvicorn[standard]
+httpx
+pydantic>=2.0
+python-dotenv
+beautifulsoup4
