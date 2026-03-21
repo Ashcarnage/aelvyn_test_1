@@ -1,0 +1,207 @@
+name: CI/CD Pipeline for aelvyn_test_1
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+  release:
+    types: [published]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+  deployments: write
+
+jobs:
+  ci-python:
+    name: Python CI (Lint, Type-check, Test)
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Cache pip dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-${{ matrix.python-version }}-${{ hashFiles('**/requirements*.txt', '**/pyproject.toml') }}
+          restore-keys: |
+            pip-${{ runner.os }}-${{ matrix.python-version }}-
+
+      - name: Install Python dependencies and tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+          pip install ruff pyright pytest pytest-cov
+
+      - name: Lint Python code with Ruff
+        run: ruff check backend/
+
+      - name: Type-check Python code with Pyright
+        run: pyright backend/
+
+      - name: Run Python tests with Pytest
+        run: pytest backend/tests/ --cov=backend/ --cov-report=xml
+
+  ci-nodejs:
+    name: Node.js CI (Lint, Type-check, Test)
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: ["18", "20"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Cache Node.js modules
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: node-${{ runner.os }}-${{ matrix.node-version }}-${{ hashFiles('frontend/package-lock.json') }}
+          restore-keys: |
+            node-${{ runner.os }}-${{ matrix.node-version }}-
+
+      - name: Install Node.js dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Lint Node.js code with ESLint
+        working-directory: frontend
+        run: npm run lint
+
+      - name: Type-check Node.js code with TSC
+        working-directory: frontend
+        run: npx tsc --noEmit
+
+      - name: Run Node.js tests with Jest
+        working-directory: frontend
+        run: npm test --if-present
+
+  build-nextjs:
+    name: Build Next.js Frontend
+    runs-on: ubuntu-latest
+    needs: [ci-nodejs]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Cache Node.js modules
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: node-${{ runner.os }}-20-${{ hashFiles('frontend/package-lock.json') }}
+          restore-keys: |
+            node-${{ runner.os }}-20-
+
+      - name: Install Node.js dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Build Next.js application
+        working-directory: frontend
+        run: npm run build
+
+      - name: Upload Next.js build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nextjs-build-artifact
+          path: frontend/.next
+
+  build-fastapi-docker:
+    name: Build FastAPI Docker Image
+    runs-on: ubuntu-latest
+    needs: [ci-python]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push FastAPI Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: backend/
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/aelvyn_test_1-fastapi:${{ github.sha }}
+            ghcr.io/${{ github.repository_owner }}/aelvyn_test_1-fastapi:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-staging:
+    name: Deploy to Staging Environment
+    runs-on: ubuntu-latest
+    needs: [build-nextjs, build-fastapi-docker]
+    environment:
+      name: staging
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Next.js build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: nextjs-build-artifact
+          path: frontend/.next
+
+      - name: Deploy to Staging
+        run: |
+          echo "Deploying FastAPI image: ghcr.io/${{ github.repository_owner }}/aelvyn_test_1-fastapi:${{ github.sha }}"
+          echo "Staging deployment complete."
+
+  deploy-production:
+    name: Deploy to Production Environment
+    runs-on: ubuntu-latest
+    needs: [build-nextjs, build-fastapi-docker]
+    environment:
+      name: production
+    if: github.event_name == 'release' && github.event.action == 'published' || github.event_name == 'workflow_dispatch'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Next.js build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: nextjs-build-artifact
+          path: frontend/.next
+
+      - name: Deploy to Production
+        run: |
+          echo "Deploying FastAPI image: ghcr.io/${{ github.repository_owner }}/aelvyn_test_1-fastapi:${{ github.sha }}"
+          echo "Production deployment complete."
